@@ -1,8 +1,11 @@
 <?php
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
 
-// ===== DEBUGGING INTENSIF =====
+// ===== DEBUGGING =====
 error_log("🟢 ADMIN.PHP DIAKSES - " . date('Y-m-d H:i:s'));
+error_log("🟢 REQUEST METHOD: " . $_SERVER['REQUEST_METHOD']);
 error_log("🟢 ACTION: " . ($_GET['action'] ?? 'none'));
 
 // Koneksi Database
@@ -10,11 +13,6 @@ $host = 'localhost';
 $dbname = 'manga';
 $username = 'root';
 $password = '';
-
-// TAMPILKAN ERROR DI BROWSER
-error_reporting(E_ALL);
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
 
 try {
     $pdo = new PDO("mysql:host=$host;dbname=$dbname;charset=utf8mb4", $username, $password);
@@ -45,83 +43,117 @@ function login($username, $password) {
 
 function logout() {
     session_destroy();
-    header("Location: ../frontend/index.php");
+    header("Location: index.php");
     exit();
 }
 
 function addManga($title, $description, $cover_url, $genre, $author) {
     global $pdo;
-    $stmt = $pdo->prepare("INSERT INTO manga (title, description, cover_url, genre, author, created_at) VALUES (?, ?, ?, ?, ?, NOW())");
-    return $stmt->execute([$title, $description, $cover_url, $genre, $author]);
+    try {
+        $stmt = $pdo->prepare("INSERT INTO manga (title, description, cover_url, genre, author, created_at) VALUES (?, ?, ?, ?, ?, NOW())");
+        $result = $stmt->execute([$title, $description, $cover_url, $genre, $author]);
+        
+        if ($result) {
+            return $pdo->lastInsertId();
+        }
+        return false;
+    } catch (PDOException $e) {
+        error_log("Error adding manga: " . $e->getMessage());
+        return false;
+    }
 }
 
 function updateManga($id, $title, $description, $cover_url, $genre, $author) {
     global $pdo;
-    $stmt = $pdo->prepare("UPDATE manga SET title = ?, description = ?, cover_url = ?, genre = ?, author = ?, updated_at = NOW() WHERE id = ?");
-    return $stmt->execute([$title, $description, $cover_url, $genre, $author, $id]);
+    try {
+        $stmt = $pdo->prepare("UPDATE manga SET title = ?, description = ?, cover_url = ?, genre = ?, author = ? WHERE id = ?");
+        return $stmt->execute([$title, $description, $cover_url, $genre, $author, $id]);
+    } catch (PDOException $e) {
+        error_log("Error updating manga: " . $e->getMessage());
+        return false;
+    }
 }
 
 function deleteManga($id) {
     global $pdo;
     try {
+        $pdo->beginTransaction();
+        
+        // Hapus chapters terlebih dahulu
         $stmt = $pdo->prepare("DELETE FROM chapters WHERE manga_id = ?");
         $stmt->execute([$id]);
         
+        // Hapus manga
         $stmt = $pdo->prepare("DELETE FROM manga WHERE id = ?");
-        return $stmt->execute([$id]);
+        $result = $stmt->execute([$id]);
+        
+        $pdo->commit();
+        return $result;
     } catch (PDOException $e) {
+        $pdo->rollBack();
         error_log("Error deleting manga: " . $e->getMessage());
         return false;
     }
 }
 
-// ===== FUNGSI ADD CHAPTER YANG DIPERBAIKI =====
 function addChapter($manga_id, $chapter_number, $title, $pages) {
     global $pdo;
     
-    error_log("🔵 addChapter DIPANGGIL");
-    error_log("🔵 Parameters: manga_id=$manga_id, chapter_number=$chapter_number, title=$title");
-    error_log("🔵 Pages data: " . print_r($pages, true));
+    error_log("🎯 ADD_CHAPTER CALLED - manga_id: $manga_id, chapter: $chapter_number");
     
     try {
-        // Validasi sederhana
-        if (empty($manga_id) || empty($chapter_number)) {
-            error_log("❌ ERROR: Data tidak lengkap");
+        // Validasi manga exists
+        $check_manga = $pdo->prepare("SELECT id, title FROM manga WHERE id = ?");
+        $check_manga->execute([$manga_id]);
+        $manga = $check_manga->fetch();
+        
+        if (!$manga) {
+            error_log("❌ MANGA_NOT_FOUND - ID: $manga_id");
             return false;
         }
         
-        // Pastikan pages adalah array dan tidak kosong
-        if (!is_array($pages) || count($pages) === 0) {
-            error_log("❌ ERROR: Pages bukan array atau kosong");
+        // Validasi input
+        if (empty($manga_id) || empty($chapter_number) || !is_array($pages) || empty($pages)) {
+            error_log("❌ INVALID_INPUT");
             return false;
         }
         
-        // Urutkan pages
+        // Cek duplikat
+        $check_duplicate = $pdo->prepare("SELECT id FROM chapters WHERE manga_id = ? AND chapter_number = ?");
+        $check_duplicate->execute([$manga_id, $chapter_number]);
+        if ($check_duplicate->fetch()) {
+            error_log("❌ DUPLICATE_CHAPTER");
+            return false;
+        }
+        
+        // Prepare data
         natsort($pages);
         $pages = array_values($pages);
-        
-        // Encode ke JSON
         $pages_json = json_encode($pages);
-        error_log("🔵 JSON encoded: " . $pages_json);
         
-        // Query INSERT langsung
+        if ($pages_json === false) {
+            error_log("❌ JSON_ENCODE_ERROR");
+            return false;
+        }
+        
+        // Insert data
         $sql = "INSERT INTO chapters (manga_id, chapter_number, title, pages, created_at) VALUES (?, ?, ?, ?, NOW())";
         $stmt = $pdo->prepare($sql);
         
-        error_log("🔵 Executing SQL: $sql");
+        $success = $stmt->execute([$manga_id, $chapter_number, $title, $pages_json]);
         
-        if ($stmt->execute([$manga_id, $chapter_number, $title, $pages_json])) {
+        if ($success) {
             $chapter_id = $pdo->lastInsertId();
-            error_log("✅ SUCCESS: Chapter created with ID: $chapter_id");
+            error_log("✅ CHAPTER_CREATED - ID: $chapter_id");
             return $chapter_id;
         } else {
             $errorInfo = $stmt->errorInfo();
-            error_log("❌ DATABASE ERROR: " . print_r($errorInfo, true));
+            error_log("❌ INSERT_FAILED: " . print_r($errorInfo, true));
             return false;
         }
         
-    } catch (Exception $e) {
-        error_log("❌ EXCEPTION: " . $e->getMessage());
+    } catch (PDOException $e) {
+        error_log("❌ PDO_EXCEPTION: " . $e->getMessage());
         return false;
     }
 }
@@ -174,123 +206,142 @@ $action = $_GET['action'] ?? 'dashboard';
 $message = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    error_log("🎯 POST REQUEST DETECTED");
+    
+    // LOGIN
     if (isset($_POST['login'])) {
-        if (login($_POST['username'], $_POST['password'])) {
+        $username = $_POST['username'] ?? '';
+        $password = $_POST['password'] ?? '';
+        
+        if (login($username, $password)) {
             $message = "Login berhasil!";
             header("Location: admin.php?action=dashboard");
             exit();
         } else {
             $message = "Username atau password salah!";
         }
-    } elseif (isset($_POST['add_manga'])) {
+    }
+    
+    // ADD MANGA
+    elseif (isset($_POST['add_manga'])) {
+        $title = $_POST['title'] ?? '';
+        $description = $_POST['description'] ?? '';
         $cover_url = $_POST['cover_url'] ?? '';
+        $genre = $_POST['genre'] ?? '';
+        $author = $_POST['author'] ?? '';
         
-        if (isset($_FILES['cover_upload']) && $_FILES['cover_upload']['error'] === 0) {
-            $uploadDir = '../backend/uploads/covers/';
-            if (!is_dir($uploadDir)) {
-                mkdir($uploadDir, 0777, true);
-            }
-            
-            $fileName = uniqid() . '_' . basename($_FILES['cover_upload']['name']);
-            $uploadFile = $uploadDir . $fileName;
-            
-            if (move_uploaded_file($_FILES['cover_upload']['tmp_name'], $uploadFile)) {
-                $cover_url = $fileName;
-            }
-        }
-        
-        if (addManga($_POST['title'], $_POST['description'], $cover_url, $_POST['genre'], $_POST['author'])) {
-            $message = "Manga berhasil ditambahkan!";
+        if (empty($title) || empty($description) || empty($genre) || empty($author)) {
+            $message = "Semua field wajib diisi!";
         } else {
-            $message = "Gagal menambahkan manga!";
+            // Handle cover upload
+            $cover_filename = '';
+            if (isset($_FILES['cover_upload']) && $_FILES['cover_upload']['error'] === UPLOAD_ERR_OK) {
+                $uploadDir = '../backend/uploads/covers/';
+                if (!is_dir($uploadDir)) {
+                    mkdir($uploadDir, 0777, true);
+                }
+                
+                $cover_tmp = $_FILES['cover_upload']['tmp_name'];
+                $cover_name = $_FILES['cover_upload']['name'];
+                $cover_ext = strtolower(pathinfo($cover_name, PATHINFO_EXTENSION));
+                $cover_filename = 'cover_' . time() . '.' . $cover_ext;
+                $cover_path = $uploadDir . $cover_filename;
+                
+                if (move_uploaded_file($cover_tmp, $cover_path)) {
+                    $cover_url = $cover_filename;
+                }
+            }
+            
+            if (addManga($title, $description, $cover_url, $genre, $author)) {
+                $message = "Manga berhasil ditambahkan!";
+                header("Location: admin.php?action=manage_manga");
+                exit();
+            } else {
+                $message = "Gagal menambahkan manga!";
+            }
         }
-    } elseif (isset($_POST['update_manga'])) {
+    }
+    
+    // UPDATE MANGA
+    elseif (isset($_POST['update_manga'])) {
+        $id = $_POST['id'] ?? 0;
+        $title = $_POST['title'] ?? '';
+        $description = $_POST['description'] ?? '';
         $cover_url = $_POST['cover_url'] ?? '';
+        $genre = $_POST['genre'] ?? '';
+        $author = $_POST['author'] ?? '';
         
-        if (isset($_FILES['cover_upload']) && $_FILES['cover_upload']['error'] === 0) {
-            $uploadDir = '../backend/uploads/covers/';
-            $fileName = uniqid() . '_' . basename($_FILES['cover_upload']['name']);
-            $uploadFile = $uploadDir . $fileName;
-            
-            if (move_uploaded_file($_FILES['cover_upload']['tmp_name'], $uploadFile)) {
-                $cover_url = $fileName;
-            }
-        }
-        
-        if (updateManga($_POST['id'], $_POST['title'], $_POST['description'], $cover_url, $_POST['genre'], $_POST['author'])) {
-            $message = "Manga berhasil diperbarui!";
+        if (updateManga($id, $title, $description, $cover_url, $genre, $author)) {
+            $message = "Manga berhasil diupdate!";
+            header("Location: admin.php?action=manage_manga");
+            exit();
         } else {
-            $message = "Gagal memperbarui manga!";
+            $message = "Gagal mengupdate manga!";
         }
-    } elseif (isset($_POST['add_chapter_btn'])) {
-        error_log("=== CHAPTER UPLOAD PROCESS STARTED ===");
+    }
+    
+    // ADD CHAPTER
+    elseif (isset($_POST['add_chapter'])) {
+        error_log("🎯 CHAPTER UPLOAD FORM DETECTED");
         
-        $manga_id = (int)$_POST['manga_id'];
-        $chapter_number = (float)$_POST['chapter_number'];
-        $title = trim($_POST['title']);
+        $manga_id = (int)($_POST['manga_id'] ?? 0);
+        $chapter_number = (float)($_POST['chapter_number'] ?? 0);
+        $title = trim($_POST['title'] ?? '');
         
-        error_log("Form Data - manga_id: $manga_id, chapter_number: $chapter_number, title: $title");
+        error_log("📝 FORM DATA - manga_id: $manga_id, chapter: $chapter_number, title: $title");
         
-        if ($manga_id > 0 && $chapter_number > 0 && isset($_FILES['pages'])) {
+        // Validasi dasar
+        if ($manga_id <= 0) {
+            $message = "❌ Pilih manga yang valid!";
+        } elseif ($chapter_number <= 0) {
+            $message = "❌ Nomor chapter harus lebih dari 0!";
+        } elseif (!isset($_FILES['pages']) || empty($_FILES['pages']['tmp_name'][0])) {
+            $message = "❌ Pilih minimal 1 file halaman!";
+        } else {
+            // Upload files
             $uploadedFiles = [];
-            $error = false;
-            
-            // PROSES UPLOAD FILE
             $uploadDir = '../backend/uploads/page/';
+            
+            // Buat folder jika belum ada
             if (!is_dir($uploadDir)) {
                 mkdir($uploadDir, 0777, true);
             }
             
+            $successCount = 0;
             foreach ($_FILES['pages']['tmp_name'] as $index => $tmpName) {
-                if ($_FILES['pages']['error'][$index] === UPLOAD_ERR_OK) {
-                    $fileExtension = strtolower(pathinfo($_FILES['pages']['name'][$index], PATHINFO_EXTENSION));
-                    $newFilename = 'ch_' . $manga_id . '_' . str_replace('.', '_', $chapter_number) . '_' . ($index + 1) . '_' . uniqid() . '.' . $fileExtension;
+                if ($_FILES['pages']['error'][$index] === UPLOAD_ERR_OK && !empty($tmpName)) {
+                    $originalName = $_FILES['pages']['name'][$index];
+                    $fileExtension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+                    $newFilename = 'ch_' . $manga_id . '_' . $chapter_number . '_' . ($index + 1) . '_' . uniqid() . '.' . $fileExtension;
                     $destination = $uploadDir . $newFilename;
                     
                     if (move_uploaded_file($tmpName, $destination)) {
                         $uploadedFiles[] = $newFilename;
-                        error_log("✅ File uploaded: $newFilename");
-                    } else {
-                        $error = true;
-                        error_log("❌ Failed to upload: " . $_FILES['pages']['name'][$index]);
-                        break;
+                        $successCount++;
                     }
                 }
             }
             
-            // JIKA UPLOAD BERHASIL, BUAT CHAPTER
-            if (!$error && !empty($uploadedFiles)) {
-                // Urutkan files berdasarkan nomor
-                natsort($uploadedFiles);
-                $uploadedFiles = array_values($uploadedFiles);
-                
-                error_log("Final files: " . print_r($uploadedFiles, true));
-                
-                // BUAT CHAPTER - PAKAI CARA SIMPLE
+            if ($successCount > 0) {
                 $chapter_id = addChapter($manga_id, $chapter_number, $title, $uploadedFiles);
                 
                 if ($chapter_id) {
-                    $message = "✅ Chapter berhasil ditambahkan dengan " . count($uploadedFiles) . " halaman! (ID: $chapter_id)";
-                    error_log("SUCCESS: Chapter created with ID $chapter_id");
+                    $message = "✅ Chapter berhasil ditambahkan dengan $successCount halaman!";
+                    header("Location: admin.php?action=view_chapters&manga_id=$manga_id");
+                    exit();
                 } else {
+                    $message = "❌ Gagal menyimpan chapter ke database!";
                     // Rollback: hapus file yang sudah diupload
                     foreach ($uploadedFiles as $file) {
                         if (file_exists($uploadDir . $file)) {
                             unlink($uploadDir . $file);
                         }
                     }
-                    $message = "❌ Gagal membuat chapter di database!";
-                    error_log("ERROR: Failed to create chapter in database");
                 }
             } else {
-                $message = "❌ Gagal upload file!";
-                error_log("ERROR: File upload failed");
+                $message = "❌ Tidak ada file yang berhasil diupload!";
             }
-        } else {
-            $message = "❌ Data tidak valid!";
-            error_log("ERROR: Invalid form data");
         }
-        error_log("=== CHAPTER UPLOAD PROCESS ENDED ===");
     }
 }
 
@@ -306,13 +357,12 @@ if (isset($_GET['delete_id'])) {
     } else {
         $message = "Gagal menghapus manga!";
     }
-    header("Location: admin.php?action=manage_manga&message=" . urlencode($message));
+    header("Location: admin.php?action=manage_manga");
     exit();
 }
 
 // Hapus Chapter
 if (isset($_GET['delete_chapter_id'])) {
-    global $pdo;
     $stmt = $pdo->prepare("DELETE FROM chapters WHERE id = ?");
     if ($stmt->execute([$_GET['delete_chapter_id']])) {
         $message = "Chapter berhasil dihapus!";
@@ -323,7 +373,7 @@ if (isset($_GET['delete_chapter_id'])) {
     exit();
 }
 
-// ===== FUNGSI VIEW =====
+// ===== VIEW FUNCTIONS =====
 function getDashboardView() {
     global $pdo;
     
@@ -436,6 +486,7 @@ function getDashboardView() {
                                     <td>' . $manga['created_at'] . '</td>
                                     <td>
                                         <a href="?action=edit_manga&id=' . $manga['id'] . '" class="btn btn-sm btn-primary"><i class="bi bi-pencil"></i></a>
+                                        <a href="?action=view_chapters&manga_id=' . $manga['id'] . '" class="btn btn-sm btn-info"><i class="bi bi-eye"></i></a>
                                         <a href="?action=manage_manga&delete_id=' . $manga['id'] . '" class="btn btn-sm btn-danger" onclick="return confirm(\'Yakin ingin menghapus manga ini?\')"><i class="bi bi-trash"></i></a>
                                     </td>
                                 </tr>';
@@ -473,9 +524,8 @@ function getAddMangaView() {
                             <input type="text" class="form-control" id="author" name="author" required>
                         </div>
                         <div class="mb-3">
-                            <label for="genre" class="form-label">Genre * (pisahkan dengan koma)</label>
-                            <input type="text" class="form-control" id="genre" name="genre" required>
-                            <div class="form-text">Contoh: Action, Adventure, Comedy</div>
+                            <label for="genre" class="form-label">Genre *</label>
+                            <input type="text" class="form-control" id="genre" name="genre" placeholder="Action, Adventure, Comedy" required>
                         </div>
                     </div>
                     <div class="col-md-6">
@@ -496,6 +546,7 @@ function getAddMangaView() {
                 </div>
                 
                 <button type="submit" name="add_manga" class="btn btn-primary">Tambah Manga</button>
+                <a href="?action=manage_manga" class="btn btn-secondary">Batal</a>
             </form>
         </div>
     </div>';
@@ -531,7 +582,7 @@ function getEditMangaView() {
                             <input type="text" class="form-control" id="author" name="author" value="' . htmlspecialchars($manga['author']) . '" required>
                         </div>
                         <div class="mb-3">
-                            <label for="genre" class="form-label">Genre * (pisahkan dengan koma)</label>
+                            <label for="genre" class="form-label">Genre *</label>
                             <input type="text" class="form-control" id="genre" name="genre" value="' . htmlspecialchars($manga['genre']) . '" required>
                         </div>
                     </div>
@@ -558,6 +609,7 @@ function getEditMangaView() {
                 </div>
                 
                 <button type="submit" name="update_manga" class="btn btn-primary">Update Manga</button>
+                <a href="?action=manage_manga" class="btn btn-secondary">Batal</a>
             </form>
         </div>
     </div>';
@@ -573,7 +625,7 @@ function getAddChapterView() {
 
     <div class="card shadow mb-4">
         <div class="card-body">
-            <form method="POST" enctype="multipart/form-data" id="chapterForm">
+            <form method="POST" enctype="multipart/form-data">
                 <div class="row">
                     <div class="col-md-6">
                         <div class="mb-3">
@@ -602,129 +654,19 @@ function getAddChapterView() {
                             <label for="pages" class="form-label">Upload Halaman Chapter *</label>
                             <input type="file" class="form-control" id="pages" name="pages[]" multiple accept="image/jpeg,image/png,image/webp" required>
                             <div class="form-text">
-                                <strong>Batasan Upload:</strong><br>
-                                - Maksimal 100 file sekaligus<br>
-                                - Maksimal 10MB per file<br>
-                                - Total maksimal 200MB untuk semua file<br>
-                                - Format: JPG, PNG, WEBP
-                            </div>
-                        </div>
-                        <div class="mb-3">
-                            <div id="file-preview" class="file-preview"></div>
-                            <div id="file-count" class="mt-2 text-muted small"></div>
-                            <div id="upload-progress" class="mt-2" style="display: none;">
-                                <div class="progress">
-                                    <div class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%"></div>
-                                </div>
-                                <small class="text-muted">Mengupload file... <span id="progress-text">0%</span></small>
+                                Pilih beberapa file gambar untuk halaman chapter
                             </div>
                         </div>
                     </div>
                 </div>
                 
-                <button type="submit" name="add_chapter_btn" class="btn btn-primary" id="submit-btn">
+                <button type="submit" name="add_chapter" class="btn btn-primary">
                     <i class="bi bi-upload"></i> Tambah Chapter
                 </button>
-                <button type="button" class="btn btn-outline-secondary" onclick="clearFileSelection()">
-                    <i class="bi bi-x-circle"></i> Bersihkan File
-                </button>
+                <a href="?action=dashboard" class="btn btn-secondary">Batal</a>
             </form>
         </div>
-    </div>
-    
-    <script>
-    function clearFileSelection() {
-        document.getElementById("pages").value = "";
-        document.getElementById("file-preview").innerHTML = "";
-        document.getElementById("file-count").innerHTML = "";
-        document.getElementById("submit-btn").disabled = false;
-    }
-
-    function formatFileSize(bytes) {
-        if (bytes === 0) return "0 Bytes";
-        const k = 1024;
-        const sizes = ["Bytes", "KB", "MB", "GB"];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
-    }
-
-    // File selection handler
-    document.getElementById("pages").addEventListener("change", function(e) {
-        const preview = document.getElementById("file-preview");
-        const fileCountDisplay = document.getElementById("file-count");
-        const files = e.target.files;
-        const maxFiles = 100;
-        const maxTotalSize = 200 * 1024 * 1024;
-        
-        if (files.length > maxFiles) {
-            alert("ERROR: Maksimal " + maxFiles + " file. Anda memilih " + files.length + " file.");
-            clearFileSelection();
-            return;
-        }
-        
-        if (files.length > 0) {
-            let totalSize = 0;
-            let fileListHTML = "<strong>File yang dipilih (" + files.length + "):</strong><br><div class=\"mt-2\">";
-            
-            const displayCount = Math.min(files.length, 10);
-            
-            for (let i = 0; i < displayCount; i++) {
-                totalSize += files[i].size;
-                fileListHTML += "<span class=\"badge bg-info me-1 mb-1\">" + (i+1) + ". " + files[i].name + " (" + formatFileSize(files[i].size) + ")</span>";
-            }
-            
-            if (files.length > displayCount) {
-                fileListHTML += "<br><span class=\"badge bg-secondary\">... dan " + (files.length - displayCount) + " file lainnya</span>";
-            }
-            
-            fileListHTML += "</div>";
-            
-            for (let i = 0; i < files.length; i++) {
-                totalSize += files[i].size;
-            }
-            
-            if (totalSize > maxTotalSize) {
-                fileListHTML = "<div class=\"alert alert-danger\"><strong>Error:</strong> Total ukuran file (" + formatFileSize(totalSize) + ") melebihi batas " + formatFileSize(maxTotalSize) + "</div>";
-                clearFileSelection();
-            } else {
-                fileCountDisplay.innerHTML = "<strong>Summary:</strong> " + files.length + " file, Total: " + formatFileSize(totalSize);
-            }
-            
-            preview.innerHTML = fileListHTML;
-        } else {
-            preview.innerHTML = "";
-            fileCountDisplay.innerHTML = "";
-        }
-    });
-
-    // Form submission handler
-    document.getElementById("chapterForm").addEventListener("submit", function(e) {
-        const files = document.getElementById("pages").files;
-        const submitBtn = document.getElementById("submit-btn");
-        
-        // Validasi dasar
-        if (files.length > 100) {
-            alert("Maksimal 100 file");
-            e.preventDefault();
-            return;
-        }
-        
-        if (files.length === 0) {
-            alert("Pilih minimal 1 file");
-            e.preventDefault();
-            return;
-        }
-        
-        // Sederhana saja - hanya disable button dan ubah text
-        submitBtn.disabled = true;
-        submitBtn.innerHTML = "<i class=\"bi bi-hourglass-split\"></i> Mengupload...";
-        
-        // Tampilkan progress bar
-        document.getElementById("upload-progress").style.display = "block";
-        
-        console.log("Form submitted, uploading files...");
-    });
-    </script>';
+    </div>';
     
     return $view;
 }
@@ -735,6 +677,7 @@ function getManageMangaView() {
     $view = '
     <div class="d-sm-flex align-items-center justify-content-between mb-4">
         <h1 class="h3 mb-0 text-gray-800">Kelola Manga</h1>
+        <a href="?action=add_manga" class="btn btn-primary">Tambah Manga</a>
     </div>
 
     <div class="card shadow mb-4">
@@ -836,7 +779,6 @@ function getViewChaptersView() {
                             <td>' . $page_count . '</td>
                             <td>' . $chapter['created_at'] . '</td>
                             <td>
-                                <a href="?action=edit_chapter&id=' . $chapter['id'] . '" class="btn btn-sm btn-primary"><i class="bi bi-pencil"></i></a>
                                 <a href="?action=view_chapters&manga_id=' . $_GET['manga_id'] . '&delete_chapter_id=' . $chapter['id'] . '" class="btn btn-sm btn-danger" onclick="return confirm(\'Yakin ingin menghapus chapter ini?\')"><i class="bi bi-trash"></i></a>
                             </td>
                         </tr>';
@@ -985,32 +927,17 @@ function getViewChaptersView() {
             max-height: 70px;
             object-fit: cover;
         }
-
-        .file-preview {
-            max-height: 150px;
-            overflow-y: auto;
-            border: 1px solid #dee2e6;
-            border-radius: 5px;
-            padding: 10px;
-            background-color: #f8f9fa;
-        }
-
-        .file-preview .badge {
-            margin-bottom: 5px;
-            font-size: 0.8em;
-        }
     </style>
 </head>
 <body>
     <?php if (!isLoggedIn()): ?>
     <!-- Login Form -->
-    <?php if (file_exists('header.php')) include 'header.php'; ?>
     <div class="login-container">
         <div class="card login-card">
             <div class="card-body p-5">
                 <h3 class="text-center mb-4">Admin MangaRead</h3>
                 <?php if (!empty($message)): ?>
-                <div class="alert alert-danger"><?= $message ?></div>
+                <div class="alert alert-danger"><?= htmlspecialchars($message) ?></div>
                 <?php endif; ?>
                 <form method="POST">
                     <div class="mb-3">
@@ -1047,7 +974,7 @@ function getViewChaptersView() {
     <div id="content">
         <?php if (!empty($message)): ?>
         <div class="alert alert-info alert-dismissible fade show" role="alert">
-            <?= $message ?>
+            <?= htmlspecialchars($message) ?>
             <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
         </div>
         <?php endif; ?>
@@ -1081,7 +1008,6 @@ function getViewChaptersView() {
         </div>
     </div>
     <?php endif; ?>
-    <?php if (file_exists('footer.php')) include 'footer.php'; ?>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0-alpha1/dist/js/bootstrap.bundle.min.js"></script>
 </body>
